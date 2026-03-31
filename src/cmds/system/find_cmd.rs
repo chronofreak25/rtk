@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use ignore::WalkBuilder;
 use std::collections::HashMap;
 use std::path::Path;
+use std::process::Command;
 
 /// Match a filename against a glob pattern (supports `*` and `?`).
 fn glob_match(pattern: &str, name: &str) -> bool {
@@ -84,9 +85,12 @@ fn parse_find_args(args: &[String]) -> Result<FindArgs> {
         return Ok(FindArgs::default());
     }
 
+    // Compound predicates are handled by run_native_find_compressed() in run_from_args().
+    // If we reach here, the caller already routed compound predicates.
+    // This is a safety net for direct parse_find_args() calls.
     if has_unsupported_find_flags(args) {
         anyhow::bail!(
-            "rtk find does not support compound predicates or actions (e.g. -not, -exec). Use `find` directly."
+            "rtk find does not support compound predicates in direct parse mode. Use run_from_args() instead."
         );
     }
 
@@ -177,7 +181,14 @@ fn parse_rtk_find_args(args: &[String]) -> Result<FindArgs> {
 }
 
 /// Entry point from main.rs — parses raw args then delegates to run().
+/// For compound predicates (-o, -exec, etc.), falls back to native find
+/// with RTK output compression applied to the results.
 pub fn run_from_args(args: &[String], verbose: u8) -> Result<()> {
+    // If args contain compound predicates, use native find + compress output
+    if has_unsupported_find_flags(args) {
+        return run_native_find_compressed(args, verbose);
+    }
+
     let parsed = parse_find_args(args)?;
     run(
         &parsed.pattern,
@@ -188,6 +199,136 @@ pub fn run_from_args(args: &[String], verbose: u8) -> Result<()> {
         parsed.case_insensitive,
         verbose,
     )
+}
+
+/// Run native `find` with the original arguments, then apply RTK's
+/// directory-grouping and truncation to compress the output.
+/// This handles compound predicates (-o, -exec, -not, etc.) that
+/// RTK's built-in find doesn't natively support.
+fn run_native_find_compressed(args: &[String], verbose: u8) -> Result<()> {
+    let timer = tracking::TimedExecution::start();
+
+    if verbose > 0 {
+        eprintln!("find (native passthrough): find {}", args.join(" "));
+    }
+
+    // Run native find
+    let output = Command::new("find")
+        .args(args)
+        .output()
+        .context("failed to run native find")?;
+
+    if !output.status.success() {
+        // Propagate native find's error output
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !stderr.is_empty() {
+            eprint!("{}", stderr);
+        }
+        std::process::exit(output.status.code().unwrap_or(1));
+    }
+
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let files: Vec<&str> = raw.lines().filter(|l| !l.is_empty()).collect();
+
+    if files.is_empty() {
+        let cmd_str = format!("find {}", args.join(" "));
+        println!("0 results");
+        timer.track(&cmd_str, "rtk find (native)", &raw, "0 results");
+        return Ok(());
+    }
+
+    // Apply RTK's directory-grouping compression
+    let max_results = 50; // default cap
+    let mut by_dir: HashMap<String, Vec<String>> = HashMap::new();
+
+    for file in &files {
+        let p = Path::new(file);
+        let dir = p
+            .parent()
+            .map(|d| d.to_string_lossy().to_string())
+            .unwrap_or_else(|| ".".to_string());
+        let dir = if dir.is_empty() { ".".to_string() } else { dir };
+        let filename = p
+            .file_name()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or_else(|| file.to_string());
+        by_dir.entry(dir).or_default().push(filename);
+    }
+
+    let mut dirs: Vec<_> = by_dir.keys().cloned().collect();
+    dirs.sort();
+    let dirs_count = dirs.len();
+    let total_files = files.len();
+
+    println!("{}F {}D:", total_files, dirs_count);
+    println!();
+
+    let mut shown = 0;
+    for dir in &dirs {
+        if shown >= max_results {
+            break;
+        }
+
+        let files_in_dir = &by_dir[dir];
+        let dir_display = if dir.len() > 50 {
+            format!("...{}", &dir[dir.len() - 47..])
+        } else {
+            dir.clone()
+        };
+
+        let remaining_budget = max_results - shown;
+        if files_in_dir.len() <= remaining_budget {
+            println!("{}/ {}", dir_display, files_in_dir.join(" "));
+            shown += files_in_dir.len();
+        } else {
+            let partial: Vec<_> = files_in_dir
+                .iter()
+                .take(remaining_budget)
+                .cloned()
+                .collect();
+            println!("{}/ {}", dir_display, partial.join(" "));
+            shown += partial.len();
+            break;
+        }
+    }
+
+    if shown < total_files {
+        println!("+{} more", total_files - shown);
+    }
+
+    // Extension summary
+    let mut by_ext: HashMap<String, usize> = HashMap::new();
+    for file in &files {
+        let ext = Path::new(file)
+            .extension()
+            .map(|e| e.to_string_lossy().to_string())
+            .unwrap_or_else(|| "none".to_string());
+        *by_ext.entry(ext).or_default() += 1;
+    }
+
+    let mut ext_line = String::new();
+    if by_ext.len() > 1 {
+        println!();
+        let mut exts: Vec<_> = by_ext.iter().collect();
+        exts.sort_by(|a, b| b.1.cmp(a.1));
+        let ext_str: Vec<String> = exts
+            .iter()
+            .take(5)
+            .map(|(e, c)| format!(".{}({})", e, c))
+            .collect();
+        ext_line = format!("ext: {}", ext_str.join(" "));
+        println!("{}", ext_line);
+    }
+
+    let rtk_output = format!("{}F {}D + {}", total_files, dirs_count, ext_line);
+    timer.track(
+        &format!("find {}", args.join(" ")),
+        "rtk find (native)",
+        &raw,
+        &rtk_output,
+    );
+
+    Ok(())
 }
 
 pub fn run(
@@ -587,6 +728,29 @@ mod tests {
         // With max=2, should not error
         let result = run("*.rs", "src", 2, None, "f", false, 0);
         assert!(result.is_ok());
+    }
+
+    // --- #922: compound predicates via native find passthrough ---
+
+    #[test]
+    fn run_from_args_compound_or() {
+        // `find . -name "*.rs" -o -name "*.toml"` — uses native find passthrough
+        let result = run_from_args(&args(&[".", "-name", "*.rs", "-o", "-name", "*.toml"]), 0);
+        assert!(result.is_ok(), "compound -o should succeed via native passthrough");
+    }
+
+    #[test]
+    fn run_from_args_compound_not() {
+        // `find . -not -name "*.rs"` — uses native find passthrough
+        let result = run_from_args(&args(&[".", "-not", "-name", "*.rs"]), 0);
+        assert!(result.is_ok(), "compound -not should succeed via native passthrough");
+    }
+
+    #[test]
+    fn run_from_args_with_prune() {
+        // `find . -path ./target -prune -name "*.rs"` — uses native find passthrough
+        let result = run_from_args(&args(&[".", "-path", "./target", "-prune", "-name", "*.rs"]), 0);
+        assert!(result.is_ok(), "-prune should succeed via native passthrough");
     }
 
     #[test]
