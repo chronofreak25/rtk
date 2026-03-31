@@ -652,6 +652,22 @@ fn rewrite_segment(seg: &str, excluded: &[String]) -> Option<String> {
         return None;
     }
 
+    // #922: find with compound predicates, actions, or advanced flags that
+    // rtk find cannot handle — skip rewrite so native find runs instead.
+    if rule.rtk_cmd == "rtk find" {
+        const UNSUPPORTED: &[&str] = &[
+            "-not", "!", "-or", "-o", "-and", "-a",
+            "-exec", "-execdir", "-delete", "-print0",
+            "-newer", "-perm", "-size", "-mtime", "-mmin",
+            "-atime", "-amin", "-ctime", "-cmin", "-empty",
+            "-link", "-regex", "-iregex", "-prune",
+            "(", ")", "\\(", "\\)",
+        ];
+        if cmd_clean.split_whitespace().any(|w| UNSUPPORTED.contains(&w)) {
+            return None;
+        }
+    }
+
     // #196: gh with --json/--jq/--template produces structured output that
     // rtk gh would corrupt — skip rewrite so the caller gets raw JSON.
     if rule.rtk_cmd == "rtk gh" {
@@ -2101,6 +2117,76 @@ mod tests {
             rewrite_command("find . -name '*.rs' -type f", &[]),
             Some("rtk find . -name '*.rs' -type f".into())
         );
+    }
+
+    // --- #922: find with compound predicates should NOT be rewritten ---
+
+    #[test]
+    fn test_rewrite_find_compound_or_skipped() {
+        // -o (OR) compound predicate — rtk find can't handle this
+        assert_eq!(
+            rewrite_command(r#"find . -name "*.ts" -o -name "*.tsx""#, &[]),
+            None,
+        );
+    }
+
+    #[test]
+    fn test_rewrite_find_exec_skipped() {
+        // -exec action — rtk find can't handle this
+        assert_eq!(
+            rewrite_command(r#"find . -name "*.log" -exec rm {} \;"#, &[]),
+            None,
+        );
+    }
+
+    #[test]
+    fn test_rewrite_find_not_skipped() {
+        // -not predicate — rtk find can't handle this
+        assert_eq!(
+            rewrite_command(r#"find . -not -name "*.pyc""#, &[]),
+            None,
+        );
+    }
+
+    #[test]
+    fn test_rewrite_find_delete_skipped() {
+        // -delete action — rtk find can't handle this
+        assert_eq!(
+            rewrite_command("find /tmp -name '*.tmp' -delete", &[]),
+            None,
+        );
+    }
+
+    #[test]
+    fn test_rewrite_find_prune_skipped() {
+        // -prune — rtk find can't handle this
+        assert_eq!(
+            rewrite_command(r#"find . -path ./node_modules -prune -name "*.js""#, &[]),
+            None,
+        );
+    }
+
+    #[test]
+    fn test_rewrite_find_simple_still_works() {
+        // Simple find should still be rewritten
+        assert_eq!(
+            rewrite_command("find . -name '*.rs'", &[]),
+            Some("rtk find . -name '*.rs'".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_find_compound_in_chain() {
+        // Compound find in a chain — the find segment should pass through, other parts rewrite
+        let result = rewrite_command(
+            r#"find . -name "*.ts" -o -name "*.tsx" | head -20"#,
+            &[],
+        );
+        // The find segment has -o so it should NOT be rewritten to rtk find.
+        // head -20 should be rewritten to rtk read.
+        if let Some(r) = &result {
+            assert!(!r.contains("rtk find"), "find with -o should not be rewritten, got: {}", r);
+        }
     }
 
     // --- Ensure PATTERNS and RULES stay aligned after modifications ---
